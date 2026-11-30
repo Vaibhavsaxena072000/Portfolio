@@ -7,9 +7,13 @@
  * from all over the screen are assigned a target point inside its letters and
  * are pulled there by a spring attraction force with a swirl component and
  * velocity damping. Once they settle they lock to the text, so the word is
- * literally made of particles (the DOM text itself stays transparent). When
- * the text leaves the screen, or its content changes, its particles are thrown
- * outwards and rejoin the field, ready to build the next word.
+ * literally made of particles. Once nearly every particle has landed, a quick
+ * wave turns them from the cool ambient colours into the element's own CSS
+ * text colour, and the real DOM text fades in underneath so the word reads
+ * crisply; the particles then dim to a faint shimmer on top of it. When the
+ * text leaves the screen, or its content changes, the DOM text hides again and
+ * its particles are thrown outwards and rejoin the field, ready to build the
+ * next word.
  *
  * Rendering is on the GPU (THREE.Points + additive-blended shader); the
  * physics integration runs on the CPU, which is cheap at this particle count.
@@ -37,12 +41,19 @@ type Entry = {
   pending: number; // timer for a delayed (re)assembly
   left: number;
   top: number;
+  w: number; // width when the letters were sampled, for the colour wave
+  arrived: number; // particles that have locked onto their target
+  age: number; // simulated seconds since assembly (slows down with the physics when frames drop)
+  formedAt: number; // when the word was complete (s); 0 while forming
+  revealed: boolean; // the DOM text is showing under the particles
 };
 
-const ATTRACT = 70; // spring strength pulling a particle to its target
-const DAMPING = 13; // velocity damping per second while travelling (just under critical)
+const ATTRACT = 95; // spring strength pulling a particle to its target
+const DAMPING = 17; // velocity damping per second while travelling (just under critical; SWIRL must stay below DAMPING/sqrt(ATTRACT))
 const SWIRL = 0.7; // sideways force far from the target, makes paths curve instead of fly straight
 const STEP = 1 / 90; // fixed physics sub-step, so motion is the same at any frame rate
+const SWEEP = 0.35; // seconds the colour wave takes to cross a word
+const TINT_TIME = 0.3; // seconds for one particle to change colour
 const COLORS = [
   [0.31, 0.89, 1.0], // cyan
   [0.23, 0.51, 0.96], // blue
@@ -71,6 +82,9 @@ let owner: Int16Array; // entry id, or -1 when free
 let locked: Uint8Array;
 let wake: Float32Array; // time (s) at which an assigned particle starts moving
 let mix: Float32Array; // 0 = ambient look, 1 = text look (also the GPU attribute)
+let tint: Float32Array; // 0 = ambient colour, 1 = the word's colour
+let fade: Float32Array; // 1 = dimmed, because the real text is showing underneath
+let goal: Float32Array; // r, g, b of the word the particle belongs to
 let aSize: Float32Array;
 let seed: Float32Array;
 
@@ -92,7 +106,23 @@ export function registerParticleText(el: HTMLElement): () => void {
   }
   let entry = entries.get(el);
   if (!entry) {
-    entry = { id: nextId++, el, visible: false, held: false, gen: 0, count: 0, size: 2, pending: 0, left: 0, top: 0 };
+    entry = {
+      id: nextId++,
+      el,
+      visible: false,
+      held: false,
+      gen: 0,
+      count: 0,
+      size: 2,
+      pending: 0,
+      left: 0,
+      top: 0,
+      w: 1,
+      arrived: 0,
+      age: 0,
+      formedAt: 0,
+      revealed: false,
+    };
     entries.set(el, entry);
     byId[entry.id] = entry;
   }
@@ -114,7 +144,7 @@ export function refreshParticleText(el: HTMLElement) {
   if (!e) return;
   release(e, true);
   window.clearTimeout(e.pending);
-  if (e.visible) e.pending = window.setTimeout(() => void assemble(e), 420);
+  if (e.visible) e.pending = window.setTimeout(() => void assemble(e), 260);
 }
 
 // ---------- setup ----------
@@ -146,6 +176,9 @@ function setup() {
   locked = new Uint8Array(N);
   wake = new Float32Array(N);
   mix = new Float32Array(N);
+  tint = new Float32Array(N);
+  fade = new Float32Array(N);
+  goal = new Float32Array(N * 3);
   aSize = new Float32Array(N);
   seed = new Float32Array(N);
   const color = new Float32Array(N * 3);
@@ -164,6 +197,9 @@ function setup() {
   geometry.setAttribute("aSize", new BufferAttribute(aSize, 1));
   geometry.setAttribute("aMix", new BufferAttribute(mix, 1));
   geometry.setAttribute("aSeed", new BufferAttribute(seed, 1));
+  geometry.setAttribute("aTint", new BufferAttribute(tint, 1));
+  geometry.setAttribute("aFade", new BufferAttribute(fade, 1));
+  geometry.setAttribute("aGoal", new BufferAttribute(goal, 3));
 
   material = new ShaderMaterial({
     transparent: true,
@@ -176,15 +212,21 @@ function setup() {
       attribute float aSize;
       attribute float aMix;
       attribute float aSeed;
+      attribute float aTint;
+      attribute float aFade;
+      attribute vec3 aGoal;
       uniform float uPixelRatio;
       uniform float uTime;
       varying vec3 vColor;
       varying float vAlpha;
       void main() {
-        vColor = aColor;
-        // Free particles twinkle faintly; particles that form a word glow steadily.
+        // Colour morphs from the ambient palette to the word's colour, brightening briefly mid-way.
+        float g = aTint * aTint * (3.0 - 2.0 * aTint);
+        vColor = mix(aColor, aGoal, g) + 4.0 * g * (1.0 - g) * 0.35;
+        // Free particles twinkle faintly; particles that form a word glow steadily,
+        // then dim to a shimmer once the real text shows underneath them.
         float twinkle = 0.75 + 0.25 * sin(uTime * 1.7 + aSeed * 40.0);
-        vAlpha = mix((0.16 + aSeed * 0.22) * twinkle, 0.95, aMix);
+        vAlpha = mix((0.16 + aSeed * 0.22) * twinkle, 0.95, aMix) * (1.0 - 0.72 * aFade);
         gl_PointSize = aSize * uPixelRatio;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }`,
@@ -270,7 +312,9 @@ async function assemble(e: Entry) {
     e.held = false;
     return;
   }
-  const fs = parseFloat(getComputedStyle(e.el).fontSize) || 24;
+  const style = getComputedStyle(e.el);
+  const fs = parseFloat(style.fontSize) || 24;
+  const rgb = parseColor(style.color);
   const img = rasterize(e.el, box);
 
   // Dense sampling, loosened until the word fits its share of the pool.
@@ -290,6 +334,11 @@ async function assemble(e: Entry) {
   e.top = box.top;
   e.size = Math.max(3, step * 2.4);
   e.count = 0;
+  e.w = box.width;
+  e.arrived = 0;
+  e.age = 0;
+  e.formedAt = 0;
+  e.revealed = false;
   // Take free particles starting from a random index: they are spread over the whole screen.
   let i = Math.floor(Math.random() * N);
   for (let scanned = 0; scanned < N && need > 0; scanned++, i = (i + 1) % N) {
@@ -300,10 +349,12 @@ async function assemble(e: Entry) {
     ox[i] = targets[t];
     oy[i] = targets[t + 1];
     // Letters fill left to right, with a little randomness.
-    wake[i] = now + (ox[i] / box.width) * 0.35 + Math.random() * 0.3;
+    wake[i] = now + (ox[i] / box.width) * 0.25 + Math.random() * 0.15;
+    goal.set(rgb, i * 3);
     e.count++;
     need--;
   }
+  geometry.attributes.aGoal.needsUpdate = true;
   e.el.dataset.emb = "held";
 }
 
@@ -312,6 +363,9 @@ function release(e: Entry, burst: boolean) {
   if (!e.held && !e.count) return;
   e.held = false;
   e.count = 0;
+  e.arrived = 0;
+  e.formedAt = 0;
+  e.revealed = false;
   if (!ready) return;
   const cx = e.left + e.el.offsetWidth / 2;
   const cy = e.top + e.el.offsetHeight / 2;
@@ -329,7 +383,7 @@ function release(e: Entry, burst: boolean) {
       vy[i] = Math.sin(a) * s;
     }
   }
-  if (e.el.dataset.emb === "held") e.el.dataset.emb = "armed";
+  if (e.el.dataset.emb === "held" || e.el.dataset.emb === "formed") e.el.dataset.emb = "armed";
 }
 
 // ---------- physics + render loop ----------
@@ -355,6 +409,7 @@ function frame(ms: number) {
     const b = e.el.getBoundingClientRect();
     e.left = b.left;
     e.top = b.top;
+    e.age += dt;
   }
 
   const damp = Math.exp(-DAMPING * h);
@@ -394,6 +449,7 @@ function frame(ms: number) {
         textLook = 1 - Math.min(1, dist / 220);
         if (dist < 1.5 && Math.abs(vx[i]) + Math.abs(vy[i]) < 40) {
           locked[i] = 1;
+          e.arrived++;
           vx[i] = vy[i] = 0;
           x = tx;
           y = ty;
@@ -412,13 +468,37 @@ function frame(ms: number) {
       else if (y > H + 20) y -= H + 40;
     }
 
+    // Colour: once the word is complete, a wave crosses it left to right and turns
+    // each particle the word's colour. Particles that leave a word slowly cool back.
+    if (e && e.formedAt) {
+      const u = (t - e.formedAt - (ox[i] / e.w) * SWEEP - seed[i] * 0.05) / TINT_TIME;
+      if (u > tint[i]) tint[i] = Math.min(1, u);
+    } else if (tint[i] > 0) {
+      tint[i] = Math.max(0, tint[i] - dt * (e ? 2 : 0.5));
+    }
+    fade[i] += ((e && e.revealed && locked[i] ? 1 : 0) - fade[i]) * ease;
+
     pos[k] = x;
     pos[k + 1] = y;
     mix[i] += (textLook - mix[i]) * ease;
     aSize[i] = size * (0.8 + 0.2 * mix[i]);
   }
 
+  // A word is complete once nearly all its particles have landed; shortly after the
+  // colour wave has crossed it, the real text fades in underneath for crisp reading.
+  for (const e of entries.values()) {
+    if (!e.held || !e.count) continue;
+    if (!e.formedAt) {
+      if (e.arrived >= e.count * 0.9 || e.age > 3) e.formedAt = t;
+    } else if (!e.revealed && t > e.formedAt + SWEEP + TINT_TIME * 0.6) {
+      e.revealed = true;
+      e.el.dataset.emb = "formed";
+    }
+  }
+
   geometry.attributes.position.needsUpdate = true;
+  geometry.attributes.aTint.needsUpdate = true;
+  geometry.attributes.aFade.needsUpdate = true;
   geometry.attributes.aSize.needsUpdate = true;
   geometry.attributes.aMix.needsUpdate = true;
   material.uniforms.uTime.value = t;
@@ -489,4 +569,12 @@ function shuffle(pairs: number[]) {
     pairs[b] = x;
     pairs[b + 1] = y;
   }
+}
+
+/** Parses a computed CSS colour ("rgb(255, 77, 90)" or "color(srgb 1 0.3 0.35)") into [r, g, b] in 0–1. */
+function parseColor(css: string): number[] {
+  const n = css.match(/[\d.]+/g)?.map(Number);
+  if (!n || n.length < 3) return [1, 1, 1];
+  const scale = css.startsWith("color(") ? 1 : 255;
+  return [n[0] / scale, n[1] / scale, n[2] / scale];
 }

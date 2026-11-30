@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 type Engine = typeof import("@/lib/particle-text");
 
@@ -33,8 +33,9 @@ export default function ParticleCycler({ words, holdMs = 3800 }: { words: string
   }, [words.length, holdMs]);
 
   // Every word change (including wrapping back to the first) scatters the old word and builds the new one.
+  // A layout effect, so the new word's text is hidden before it is ever painted.
   const mounted = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!mounted.current) {
       mounted.current = true;
       return;

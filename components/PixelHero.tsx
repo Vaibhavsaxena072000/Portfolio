@@ -36,16 +36,11 @@ export default function PixelHero({ photo, focus, zoom, label, children }: Props
       <canvas ref={canvasRef} className="hero-canvas" role="img" aria-label={label} />
       <div className="hero-copy">
         {children}
-        <p className="hint">
-          {missingPhoto ? (
+        {missingPhoto && (
+          <p className="hint">
             <span className="hint-note">Showing a stand-in portrait. Add your photo at public/me.jpg.</span>
-          ) : (
-            <>
-              <span className="hint-hover">Move your cursor over the portrait.</span>
-              <span className="hint-touch">Drag across the portrait.</span>
-            </>
-          )}
-        </p>
+          </p>
+        )}
       </div>
     </section>
   );
